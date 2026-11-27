@@ -1,0 +1,14 @@
+# Offline_Download 运行时依赖
+# Python 3.11+ 用内置 tomllib，可去掉 tomli
+#
+# 这是唯一的依赖来源：deploy/install.sh 的 pip_install 用 `pip install -r` 读取本文件
+# （离线 vendor wheels 与在线镜像两条路径都读它）。新增/调整依赖只改这里，
+# 不要在 install.sh 里再写一份包名或版本约束。
+# 本文件会被 copy_app 复制到安装目录，请勿写入 pip 命令行选项或本机路径。
+aiogram>=3.15,<4
+aiohttp>=3.9,<4
+tomli>=2.0;python_version<"3.11"
+
+# 开发/测试（可选，生产环境不需要；本机验证时单独安装）
+# pytest>=8
+# pytest-asyncio>=0.23

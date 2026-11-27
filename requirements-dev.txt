@@ -1,0 +1,13 @@
+# 开发/验证依赖（生产环境不需要）
+# 用法：python3 -m pip install --user -r requirements-dev.txt
+# 运行时会一并安装 requirements.txt 里的依赖，避免"只装了一半"。
+-r requirements.txt
+
+pytest>=8
+pytest-asyncio>=0.23
+coverage>=7
+pyflakes>=3
+
+# Windows 的 zoneinfo 没有系统时区库，缺了它配置校验测试会成片失败；
+# Linux 一般由系统 tzdata 提供，这里不装。
+tzdata>=2024.1; sys_platform == "win32"

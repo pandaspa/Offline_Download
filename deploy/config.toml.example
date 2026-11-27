@@ -1,0 +1,75 @@
+# Offline_Download 配置示例
+# 复制为 /opt/offload/config.toml，chmod 600。程序不会改写此文件。
+# 任意字段都可用环境变量覆盖：OFFLOAD_<段名>_<键名>，如 OFFLOAD_TELEGRAM_TOKEN。
+
+[telegram]
+token = ""                 # 123456:ABC...（@BotFather 获取）
+bind_code = ""             # 安装脚本自动生成 16 位随机码；/bind <口令> 时校验
+
+[qbittorrent]
+url = "http://127.0.0.1:8080"
+username = ""              # 127.0.0.1 + LocalHostAuth=false 时留空
+password = ""
+save_path = "/opt/offload/downloads"   # 必须在安装目录下：systemd unit 的 ReadWritePaths 只放开了 APP_DIR，
+                                       # 改到 /data 之类的位置会让服务报 Permission denied（doctor 以 root 跑，看不出这个问题）
+category = "offload"
+listen_port = 0            # 仅记录用；真正下发 qB 的是 policy.qb_listen_port
+
+[webdav]
+base_url = "https://dav.example.com"
+username = ""
+password = ""
+remote_dir = "/offload"
+upload_concurrency = 2
+retries = 3
+chunk_size_kb = 1024       # 流式 PUT 的读盘块；千兆口可调 2048，慢盘/低内存调 256
+idle_timeout_sec = 300
+verify_tls = true          # 自签证书的小众网盘可设 false
+verify_after_upload = true # 上传后逐个 PROPFIND 终验；网盘太慢可关
+verify_concurrency = 4     # 终验并发（纯 PROPFIND，比上传并发可以高一些）
+
+[policy]
+remote_path_template = "{date}_{name}"  # → /offload/2026-11-08_xxx/（必须含 {name}）
+delete_after_upload = true
+upload_enabled = true      # false = 整条上传链路关闭：下载完成即收尾 done，本地文件保留
+                           #（网盘侧不可写时的过渡用法；此时 [webdav] base_url 可以不填）
+magnet_timeout_sec = 120
+stall_timeout_sec = 86400 # 下载无进展多久判死（0=不限）；冷门种子建议 0 或调大
+min_free_disk_mb = 1000
+max_active_downloads = 2
+max_concurrent_uploads = 1   # 同时上传的任务数（每个任务内部还有 webdav.upload_concurrency）
+disk_cache_mb = 128        # 2GB 内存机器
+max_files_per_torrent = 1500
+max_file_size_mb = 0       # 单文件上限（MB，0=不限）。WebDAV 不支持分片续传，超大文件断线要整文件重传
+on_missing_files = "redownload"  # 迁移后本地文件缺失：redownload | fail
+
+# ---- qB 队列 / 端口 / tracker（没有速度时先看这几项）----
+qb_queueing = false        # 默认关闭 qB 自带队列。开着时超出的种子长期 queuedDL（永远 0 速度），
+                           # 和"没资源"长得一模一样。本项目自己用 max_active_downloads 控制并发。
+qb_listen_port = 0         # 0 = 不动 qB 的端口。固定成 51413 之类的值后，在云厂商安全组放行
+                           # TCP+UDP 同端口，qB 的连接状态才会从 firewalled 变成 connected。
+apply_qb_preferences = true # 每次启动把上面这些偏好下发 qB（幂等，逐项容错）
+tracker_autofix = true     # 体检发现没速度/没元数据时，补一批公共 tracker 并重新 announce（一次）
+no_source_timeout_sec = 900 # 体检确认"全网 0 做种者"持续多久自动判失败；0 = 不判（交给 stall_timeout_sec）
+
+[ui]
+display_tz = "Asia/Shanghai"
+progress_interval_sec = 60
+keep_terminal_tasks = 200
+
+[daemon]
+data_dir = "/opt/offload/data"   # 同上：必须在 APP_DIR 下，否则 systemd 沙箱会拒绝写
+poll_interval_sec = 3
+log_level = "INFO"
+
+# ---- 跨机器互斥：两台 VPS 用同一个 bot token 时只允许一台在跑 ----
+# 租约写在网盘上（完整路径，不受 webdav.remote_dir 影响）。新机器启动会接管控权，
+# 旧机器在 check_interval_sec 内发现租约不是自己的就自动退出（exit 4）。
+# 旧机器会被写进 data/cluster.json 的"已被接管"标记，重启会拒绝启动，
+# 确认新机器不再需要后执行 `offload lease --clear` 才能重新启用旧机器。
+[cluster]
+enabled = true
+lease_path = "offload-cluster/instance.json"
+check_interval_sec = 120      # 运行中复查租约的间隔（>=15）
+settle_sec = 3                # 启动写完租约后等多久复查，让"最后写入者"定胜负
+instance_id = ""              # 留空 = 自动用 /etc/machine-id；克隆整机镜像时才需要手填
