@@ -62,11 +62,11 @@
 **方式 A：从 Git 直接拉取（目标机不需要预先有项目文件）**
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/<你的用户名>/<仓库名>/main/deploy/install.sh) \
+bash <(curl -fsSL https://raw.githubusercontent.com/pandaspa/Offline_Download/main/deploy/install.sh) \
   --repo https://github.com/pandaspa/Offline_Download.git
 # 也可指定安装目录 / 端口：
 bash <(curl -fsSL <install.sh 的 raw 链接>) \
-  --repo https://github.com/<你的用户名>/<仓库名>.git \
+  --repo https://github.com/pandaspa/Offline_Download.git \
   --config /root/offload/config.toml
 ```
 
