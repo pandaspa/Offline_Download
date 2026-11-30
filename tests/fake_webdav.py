@@ -34,6 +34,8 @@ class FakeWebDAV:
     require_auth: Optional[tuple[str, str]] = None
     redirect_on_put_to: Optional[str] = None
     fail_put_status: int = 500
+    fail_put_body: str = "injected failure"   # 500 响应体（默认纯文本；可设成 nginx 的整页 HTML）
+    fail_put_paths: set[str] = field(default_factory=set)  # 这些路径的 PUT 永远失败
     retry_after: int = 1
     rate_limit_puts: int = 0           # 前 N 次 PUT 返回 429
     _pk: int = 0
@@ -73,9 +75,12 @@ class FakeWebDAV:
         if self.rate_limit_puts > 0:
             self.rate_limit_puts -= 1
             return web.Response(status=429, headers={"Retry-After": str(self.retry_after)})
+        if path in self.fail_put_paths:
+            # 只让指定文件失败：复现"54 个文件里只有 1 个撞上 500"
+            return web.Response(status=self.fail_put_status, text=self.fail_put_body)
         if self.fail_put_times > 0:
             self.fail_put_times -= 1
-            return web.Response(status=self.fail_put_status, text="injected failure")
+            return web.Response(status=self.fail_put_status, text=self.fail_put_body)
         parent = path.rsplit("/", 1)[0] or "/"
         if parent != "/" and parent not in self.dirs:
             return web.Response(status=409, text="parent missing")

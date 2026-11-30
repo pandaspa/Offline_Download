@@ -44,21 +44,6 @@ LOG = logging.getLogger("offload.bot")
 _BIND_RE = re.compile(r"^(?:/bind(?:@\w+)?)\s+(\S+)$", re.IGNORECASE)
 _MAGNET_RE = re.compile(r"^magnet:\?[^\s\"'<>]+", re.IGNORECASE)
 _URL_RE = re.compile(r"^(https?|ftp)://[^\s\"'<>]+", re.IGNORECASE)
-
-
-def callback_chat_id(query: Any) -> int:
-    """按钮鉴权用 chat id（与文本命令口径一致）：按钮在哪个会话里点就按哪个会话。
-
-    私聊 chat.id == from_user.id；群聊里若按 from_user 鉴权，会出现"群里发
-    命令可以、点按钮却未授权"的拧巴现象。inline 模式拿不到 message 时退回
-    from_user（此时的回复也只发给这个人）。
-    """
-    msg = getattr(query, "message", None)
-    chat = getattr(msg, "chat", None)
-    if chat is not None and getattr(chat, "id", None) is not None:
-        return chat.id
-    user = getattr(query, "from_user", None)
-    return user.id if user else 0
 _NUMBER_RE = re.compile(r"^([0-9]{1,3})$")
 
 UNAUTH_RATE_SEC = 60
@@ -83,6 +68,21 @@ class Reply(str):
 
 def reply_of(screen: ui.Screen) -> Reply:
     return Reply(screen.text, screen.keyboard)
+
+
+def callback_chat_id(query: Any) -> int:
+    """按钮鉴权用 chat id（与文本命令口径一致）：按钮在哪个会话里点就按哪个会话。
+
+    私聊 chat.id == from_user.id；群聊里若按 from_user 鉴权，会出现"群里发
+    命令可以、点按钮却未授权"的拧巴现象。inline 模式拿不到 message 时退回
+    from_user（此时的回复也只发给这个人）。
+    """
+    msg = getattr(query, "message", None)
+    chat = getattr(msg, "chat", None)
+    if chat is not None and getattr(chat, "id", None) is not None:
+        return chat.id
+    user = getattr(query, "from_user", None)
+    return user.id if user else 0
 
 
 def torrent_file_name(file_name: str) -> str:

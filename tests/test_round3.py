@@ -283,6 +283,7 @@ async def test_upload_concurrency_limit(tmp_path):
             worker.cfg, worker.db, worker.dav, worker.notifier = cfg, db, dav, notifier
             worker.uploader = Uploader(cfg, db, dav)
             worker._upload_tasks = {}
+            worker._upload_rate = {}          # upload_stats() 的速度采样基线（__init__ 里才有）
             await worker._run_uploading()
             assert len(worker._upload_tasks) == 1, worker._upload_tasks.keys()
             await asyncio.gather(*worker._upload_tasks.values(), return_exceptions=True)

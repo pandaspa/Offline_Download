@@ -130,6 +130,10 @@ def _rel_matches(rel: str, wanted: list[str]) -> bool:
 
 
 class Uploader:
+    # 上传心跳间隔（秒）。慢链路传大文件时日志长期只有"开始上传"一行，
+    # 出故障时无法区分"还在传"与"挂死了"；每隔这么久打一行进度。
+    HEARTBEAT_INTERVAL = 60.0
+
     def __init__(self, cfg: Config, db: DB, dav: WebDAV) -> None:
         self.cfg = cfg
         self.db = db
@@ -163,13 +167,39 @@ class Uploader:
                 # 取消与上传竞态：用户取消优先，不要用 FAILED 覆盖 CANCELED
                 LOG.info("任务 %s 已取消，忽略上传异常：%s", task.code, util.redact(str(exc)))
                 return current
-            msg = f"上传失败: {util.redact(str(exc))}"
+            msg = self._failure_message(task, exc)
             LOG.error("任务 %s %s（本地文件保留）", task.code, msg)
             # 条件写：这期间用户若点了「取消」，不能把 canceled 覆盖成 failed
             return self.db.set_status(task.id, FAILED, expect=(UPLOADING,), error=msg)
         finally:
             self._running.discard(task.id)
             self.progress.pop(task.id, None)
+
+    def _failure_message(self, task: Task, exc: BaseException) -> str:
+        """失败通知第一行必须回答"传了多少、还要补多少"。
+
+        2026-11-30 的教训：54 个文件里只有 1 个 mp4 撞上服务端 500，通知却只写了
+        `上传失败: PUT … → HTTP 500 <html>…`。用户看不出另外 53 个早已传好、重试也只
+        补传这 1 个，以为整批都白传了，还把同一个任务反复重跑。
+        """
+        detail = util.redact(str(exc))
+        try:
+            done, _verified, total = self.db.file_progress(task.id)
+        except Exception:  # DB 异常不该把原始错误盖掉
+            done = total = 0
+        if total <= 0 or done <= 0:
+            # 一个都没传成（鉴权/连接/首个文件就失败）：进度前缀只是噪音
+            return f"上传失败：{detail}"
+        if done >= total:
+            # 全部文件 PUT 成功 → 失败发生在终验/清理阶段（例如远端大小不一致）
+            head = f"上传失败：{total} 个文件都已传完，后续校验/清理出错"
+        else:
+            left = total - done
+            head = (
+                f"上传失败：{done}/{total} 个文件已成功，仅剩 {left} 个未传"
+                f"（重试只补传这些，已传的按远端大小自动跳过）"
+            )
+        return f"{head}\n{detail}"
 
     async def _run_inner(self, task: Task, *, resume: bool) -> Task:
         if task.status != UPLOADING:
@@ -299,6 +329,14 @@ class Uploader:
             asyncio.create_task(one(i, f[0], f[1], f[2]), name=f"put:{sanitize_rel(f[1])}")
             for i, f in enumerate(files)
         ]
+        # 心跳：慢链路上传一个大文件可能几十分钟没有任何"事件"级日志，出问题时
+        # 光看 /tmp/offload.log 分不清"还在传"和"挂死了"（2026-11-30 现场：
+        # 11:33 之后再无一行，实际是 PUT 静默卡住）。每 60s 打一行进度，
+        # 让日志本身能证明"还在动"。看门狗负责掐断，心跳负责让人看见。
+        heartbeat = asyncio.create_task(
+            self._heartbeat(task, total, lambda: done_bytes + sum(inflight.values()), inflight),
+            name=f"heartbeat:{task.code}",
+        )
         try:
             await asyncio.gather(*upload_tasks)
         except BaseException:
@@ -308,6 +346,9 @@ class Uploader:
                     t.cancel()
             await asyncio.gather(*upload_tasks, return_exceptions=True)
             raise
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
 
         # 终验（跳过本次因远端已存在而跳过的不再重复问）
         await self._verify(task, files, ensure_dir=remote_prefix, ensured=ensured)
@@ -416,16 +457,48 @@ class Uploader:
             remote_path,
             retries=self.cfg.webdav.retries,
             chunk_size=max(64, self.cfg.webdav.chunk_size_kb) * 1024,
-            on_progress=on_progress or (lambda sent, total: self._on_file_progress(remote_path, sent, total)),
+            on_progress=on_progress or (lambda sent, total: None),
             # 用户取消之后立刻掐断在途 PUT，而不是把整部电影继续写到远端
             should_abort=lambda: self._cancelled(task_id),
         )
         return "uploaded"
 
-    def _on_file_progress(self, remote_path: str, sent: int, total: int) -> None:
-        # 细粒度字节进度只用于日志限流，避免日志爆量
-        if total and sent >= total:
-            LOG.debug("PUT 完成 %s（%s）", remote_path, util.fmt_bytes(total))
+    async def _heartbeat(
+        self,
+        task: Task,
+        total: int,
+        sent_now: Callable[[], int],
+        inflight: dict[str, int],
+    ) -> None:
+        """每 HEARTBEAT_INTERVAL 秒打一行上传进度，直到被取消。
+
+        与看门狗分工：看门狗（WebDAVStallError）负责"掐断死链"，心跳负责"让人看见
+        还活着"。没有心跳时，慢链路传 20GB 的日志只有开头一行，故障现场无法判断
+        是慢还是挂——这正是 2026-11-30 排查时最费时间的地方。
+        """
+        last_sent = -1
+        last_at = asyncio.get_running_loop().time()
+        while True:
+            await asyncio.sleep(self.HEARTBEAT_INTERVAL)
+            now = asyncio.get_running_loop().time()
+            sent = sent_now()
+            speed = (sent - last_sent) / max(1e-6, now - last_at) if last_sent >= 0 else 0.0
+            last_sent, last_at = sent, now
+            active = len(inflight)
+            tail = ""
+            if active:
+                # 只报最大的那个在途文件：并发 4 时把 4 个路径都打出来日志会很难读
+                rel, part = max(inflight.items(), key=lambda kv: kv[1])
+                tail = f"，在途 {active} 个（最大 {rel} {util.fmt_bytes(part)}）"
+            LOG.info(
+                "任务 %s 上传中：%s/%s %s，%s/s%s",
+                task.code,
+                util.fmt_bytes(sent),
+                util.fmt_bytes(total),
+                util.pct(sent, total),
+                util.fmt_speed(int(speed)),
+                tail,
+            )
 
     async def _verify(self, task: Task, files, *, ensure_dir: str, ensured: set[str]) -> None:
         if not self.cfg.webdav.verify_after_upload:

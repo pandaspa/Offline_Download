@@ -200,7 +200,15 @@ def _raw_typed(value: Any, default: Any) -> Any:
             return int(value.strip())
         except ValueError as exc:
             raise ConfigError(f"环境变量值不是整数：{value!r}") from exc
-    return float(value) if isinstance(default, float) else value
+    if isinstance(default, float):
+        # cluster.settle_sec 是唯一的 float 字段。之前这里裸 float()，
+        # 写错（OFFLOAD_CLUSTER_SETTLE_SEC=abc）会抛未包装的 ValueError 栈，
+        # 而不是像 int 那样给出一句可读的 ConfigError。
+        try:
+            return float(value.strip())
+        except ValueError as exc:
+            raise ConfigError(f"环境变量值不是数字：{value!r}") from exc
+    return value
 
 
 def _merge_env(data: dict[str, Any]) -> dict[str, Any]:
@@ -243,6 +251,11 @@ def _section(cls: type, data: Mapping[str, Any] | None, name: str) -> Any:
     for k, v in data.items():
         # TOML 写错类型（token = 123）时给出明确报错，而不是在 validate 里抛 TypeError
         want = type(defaults[k])
+        if want is float and isinstance(v, int) and not isinstance(v, bool):
+            # TOML 里 3 和 3.0 是同一种数，没必要逼用户写小数点
+            # （deploy/config.toml.example 的 settle_sec = 3 就是整数）
+            kwargs[k] = float(v)
+            continue
         if not isinstance(v, want) or (want is int and isinstance(v, bool)):
             raise ConfigError(
                 f"[{name}] {k} 应为 {want.__name__}，实际是 {type(v).__name__}"
@@ -459,6 +472,10 @@ def load_config(path: str | os.PathLike, *, env: bool = True) -> Config:
         policy=_section(PolicyConfig, data.get("policy"), "policy"),
         ui=_section(UIConfig, data.get("ui"), "ui"),
         daemon=_section(DaemonConfig, data.get("daemon"), "daemon"),
+        # 漏掉这一段时 [cluster] 整段被静默忽略（enabled=false 关不掉仲裁、
+        # instance_id 不生效、未知键也不报错），而 deploy/config.toml.example 里
+        # 恰好带着这段，每个新装机器都会踩到。
+        cluster=_section(ClusterConfig, data.get("cluster"), "cluster"),
         source_path=str(p.resolve()),
     )
     return validate(cfg)

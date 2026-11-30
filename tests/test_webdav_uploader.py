@@ -191,7 +191,40 @@ async def test_uploader_verify_failure_keeps_files(tmp_path):
         await handle.stop()
     assert res.status == D.FAILED
     assert "校验失败" in res.error
+    # 全部 PUT 都成功了，失败发生在终验：通知要说明"文件都传完了"，别让人以为白传
+    assert "都已传完" in res.error, res.error
     assert (tmp_path / "downloads" / "task-1" / "a.mkv").exists()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_uploader_failure_message_reports_partial_progress(tmp_path):
+    """54 个文件里只有 1 个失败时，通知必须写清"还剩几个要补传"。
+
+    2026-11-30：一个 mp4 撞上服务端 500，通知只有一页 HTML，用户以为整批白传。
+    """
+    cfg = make_cfg(tmp_path, concurrency=1, retries=0)
+    dav_fake = FakeWebDAV(fail_put_paths={"/offload/R/z.mkv"})
+    url, handle = await start_fake_dav(dav_fake)
+    db, task = _prepare(
+        tmp_path, cfg, files=(("a.mkv", 10), ("sub/b.srt", 5), ("z.mkv", 7))
+    )
+    # 固定远端目录，才能预先指定哪个文件会 500（否则路径带日期，无法预测）
+    db.update_task(task.id, remote_path="R")
+    try:
+        async with WebDAV(url, remote_dir=cfg.webdav.remote_dir) as dav:
+            res = await Uploader(cfg, db, dav).run(task)
+    finally:
+        await handle.stop()
+    assert res.status == D.FAILED
+    assert "2/3 个文件已成功" in res.error, res.error
+    assert "仅剩 1 个未传" in res.error, res.error
+    assert "重试只补传" in res.error, res.error
+    assert "HTTP 500" in res.error, res.error
+    # 已传成功的两个文件仍保留 verified 记录，重试时才能跳过
+    rows = {r.rel: r for r in db.list_files(res.id)}
+    assert rows["a.mkv"].uploaded and rows["sub/b.srt"].uploaded
+    assert not rows["z.mkv"].uploaded
     db.close()
 
 
@@ -215,6 +248,35 @@ async def test_uploader_resume_skips_existing(tmp_path):
     assert dav_fake.puts == ["/offload/2026-11-08_任务/b.mkv"]
     rows = {r.rel: r for r in db.list_files(res.id)}
     assert rows["a.mkv"].skipped
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_upload_heartbeat_logs_progress(tmp_path, caplog):
+    """慢链路传大文件时日志必须定期有进度，否则"还在传"和"挂死了"分不清。"""
+    import logging
+
+    cfg = make_cfg(tmp_path)
+    db = D.DB(tmp_path / "hb.db")
+    up = Uploader(cfg, db, dav=None)  # 心跳不碰 dav
+    up.HEARTBEAT_INTERVAL = 0.01
+    task = db.create_task(chat_id=1, kind=D.KIND_MAGNET, source="magnet:?xt=urn:btih:abc", name="H")
+    sent = {"v": 0}
+    inflight = {"a.mkv": 0}
+
+    def sent_now() -> int:
+        sent["v"] += 1024
+        return sent["v"]
+
+    caplog.set_level(logging.INFO, logger="offload.uploader")
+    hb = asyncio.create_task(up._heartbeat(task, 10 * 1024, sent_now, inflight))
+    await asyncio.sleep(0.05)
+    hb.cancel()
+    await asyncio.gather(hb, return_exceptions=True)
+    text = caplog.text
+    assert "上传中" in text
+    assert task.code in text
+    assert "在途 1 个" in text
     db.close()
 
 

@@ -12,7 +12,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from types import SimpleNamespace
 
-from offload.__main__ import _limit_warnings, _pick_global_verdict, _supervise, main
+from offload.__main__ import (
+    _limit_warnings,
+    _pick_global_verdict,
+    _print_bbr_status,
+    _supervise,
+    main,
+)
 from tests.fake_qb import FakeQB
 from tests.fake_webdav import FakeWebDAV, start_fake_dav
 
@@ -118,6 +124,8 @@ def test_cli_doctor_all_green(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "全部通过" in out
     assert "propfind" in out
+    # 慢速最容易被误判成"网盘慢"，doctor 必须把拥塞控制摆出来
+    assert "拥塞控制（BBR）" in out
 
 
 def test_cli_bad_config(tmp_path, capsys):
@@ -126,6 +134,40 @@ def test_cli_bad_config(tmp_path, capsys):
     rc = main(["--config", str(p), "doctor"])
     assert rc == 2
     assert "配置错误" in capsys.readouterr().err
+
+
+def test_bbr_status_reports_enabled(tmp_path, capsys):
+    """BBR 开着时只打一行 ✓，不刷建议。"""
+    cc = tmp_path / "cc"
+    qd = tmp_path / "qd"
+    cc.write_text("bbr\n", encoding="utf-8")
+    qd.write_text("fq\n", encoding="utf-8")
+    _print_bbr_status(str(cc), str(qd))
+    out = capsys.readouterr().out
+    assert "tcp_congestion_control=bbr" in out
+    assert "default_qdisc=fq" in out
+    assert "⚠" not in out
+
+
+def test_bbr_status_warns_and_says_how_to_fix(tmp_path, capsys):
+    """掉回 cubic（重启后 sysctl.d 丢了）时必须点明怎么配，否则慢速会被当成网盘问题。"""
+    cc = tmp_path / "cc"
+    qd = tmp_path / "qd"
+    cc.write_text("cubic\n", encoding="utf-8")
+    qd.write_text("fq_codel\n", encoding="utf-8")
+    _print_bbr_status(str(cc), str(qd))
+    out = capsys.readouterr().out
+    assert "tcp_congestion_control=cubic" in out
+    assert "⚠" in out
+    assert "modules-load.d" in out and "tc qdisc replace" in out
+    # 对端盒子的内核版本不是部署方的行动项，必须写清楚"不需要"
+    assert "不需要" in out
+
+
+def test_bbr_status_skips_without_proc(tmp_path, capsys):
+    """非 Linux（或 /proc 不存在）不该报错，只跳过。"""
+    _print_bbr_status(str(tmp_path / "nope"), str(tmp_path / "nope2"))
+    assert "跳过" in capsys.readouterr().out
 
 
 class _SuperviseWorker:

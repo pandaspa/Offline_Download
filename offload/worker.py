@@ -168,8 +168,6 @@ class Worker:
         速度靠两次采样之间取差分：uploader 只记字节数（它不知道时间基准）。
         每轮 tick 采样一次，面板打开时读到的才是"当前速度"而不是 0。
         """
-        if not hasattr(self, "_upload_rate"):
-            self._upload_rate = {}  # 测试里用 Worker.__new__ 直接构造的实例
         now = time.monotonic()
         out: dict[str, tuple[int, int, int]] = {}
         for tid, (done, total) in self.uploader.progress.items():

@@ -441,7 +441,7 @@ def ask_retry_confirm(row: DownloadRow, *, upload: bool) -> Screen:
         label = "🔁 确认重新下载"
     return Screen(
         "\n".join([f"重试 {row.name or '—'}（#{row.code}）？", "", body]),
-        _kb([[ (label, f"dl:t2:{row.code}") ], [("⬅️ 返回下载列表", "dl")]]),
+        _kb([[(label, f"dl:t2:{row.code}")], [("⬅️ 返回下载列表", "dl")]]),
     )
 
 

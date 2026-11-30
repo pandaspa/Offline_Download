@@ -81,6 +81,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="换一个测试磁力（默认 Sintel，带 webseed 的公共种子）",
     )
+    doctor.add_argument(
+        "--upload-mb",
+        type=float,
+        default=0.0,
+        help="额外传一个指定大小的文件探针（MB，0=跳过）。服务端临时目录/单请求上限"
+        "只在传大文件时才暴露，小探针永远查不出来",
+    )
     probe = sub.add_parser("probe", parents=[sub_common], help="连接 qB 打印版本与偏好键")
     probe.add_argument("--json", action="store_true", help="以 JSON 输出")
     diag = sub.add_parser(
@@ -142,6 +149,7 @@ async def _dispatch(command: str, cfg: Config, args: argparse.Namespace) -> int:
             magnet=bool(getattr(args, "magnet", False) or getattr(args, "magnet_full", False)),
             magnet_full=bool(getattr(args, "magnet_full", False)),
             test_magnet=str(getattr(args, "test_magnet", "") or ""),
+            upload_mb=float(getattr(args, "upload_mb", 0.0) or 0.0),
         )
     if command == "magnet-test":
         return await _magnet_test(
@@ -572,12 +580,55 @@ def _qb_prefs(cfg: Config) -> dict[str, object]:
     return prefs
 
 
+def _print_bbr_status(
+    cc_path: str = "/proc/sys/net/ipv4/tcp_congestion_control",
+    qd_path: str = "/proc/sys/net/core/default_qdisc",
+) -> None:
+    """打印本机拥塞控制状态。
+
+    为什么放在 doctor 里：回传慢最容易被误判成"网盘慢/没资源"，而真实原因常常是
+    重启后 BBR 没了（sysctl.d 没写、模块没加载）。这个检查把"是否 bbr"直接摆在
+    doctor 输出里，省掉一整套 curl 测速 + 猜测。
+
+    两个路径参数只为了让测试能喂临时文件（生产永远走 /proc）。
+    """
+    import platform
+
+    cc_file = Path(cc_path)
+    qd_file = Path(qd_path)
+    if not cc_file.exists():
+        print("  - 非 Linux 或无 /proc：跳过（本项目只在 Linux 部署）")
+        return
+    try:
+        cc = cc_file.read_text().strip()
+    except OSError as exc:
+        print(f"  - 读不到拥塞控制设置：{exc}")
+        return
+    qd = qd_file.read_text().strip() if qd_file.exists() else "未知"
+    if cc == "bbr":
+        print(f"  ✓ tcp_congestion_control=bbr（default_qdisc={qd}）")
+    else:
+        print(f"  ⚠ tcp_congestion_control={cc or '未知'}（default_qdisc={qd}）")
+        print(
+            "    → 回传走 TCP：跨网/CGNAT 链路在 cubic 下可能只有几十 KB/s，开 BBR 常能快几十倍。\n"
+            "      启用：deploy/install.sh 会自动配置；手工则写 /etc/modules-load.d/bbr.conf\n"
+            "      （tcp_bbr、sch_fq）+ /etc/sysctl.d/99-bbr.conf 后 sysctl --system，\n"
+            "      再 tc qdisc replace dev <网卡> root fq（已有接口不会自动换 qdisc）。"
+        )
+    kernel = platform.release()
+    print(
+        f"  （内核 {kernel}；对端如果是不支持 BBR 的老内核也不需要开——"
+        "拥塞控制只在发送端生效）"
+    )
+
+
 async def _doctor(
     cfg: Config,
     *,
     magnet: bool = False,
     magnet_full: bool = False,
     test_magnet: str = "",
+    upload_mb: float = 0.0,
 ) -> int:
     from .qb import QBittorrent
     from .webdav import WebDAV
@@ -684,7 +735,7 @@ async def _doctor(
         if dav is None:
             raise _SkipProbe()
         await dav.open()
-        report = await dav.probe()
+        report = await dav.probe(probe_size_mb=upload_mb)
         for k, v in report.items():
             if k == "propfind_expect":
                 continue
@@ -723,6 +774,17 @@ async def _doctor(
                 )
         elif failed and any("HTTP 40" in f for f in failed):
             print("  → 4xx：路径或权限被拒；看上面返回体里的 <d:exception> 字段。")
+        # 小文件全过、大文件失败 = 服务端临时目录/单请求上限（2026-11-30 的 500）
+        big = report.get("put_big")
+        if isinstance(big, str) and not big.startswith("ok") and not failed:
+            print(
+                "  → 小文件能写、大文件写不进去：问题在服务端的上传缓冲区/体积限制，"
+                "不在账号或路径。\n"
+                "    对端是 nginx 时，PUT 的请求体会先落到 client_body_temp_path：\n"
+                "    ① 该目录所在分区必须放得下最大的文件（/tmp 是 tmpfs 时，内存有多大就只能传多大）；\n"
+                "    ② 检查 client_max_body_size 是否被某个 server/location 段覆盖成小值；\n"
+                "    ③ 确认 nginx 的 error_log 没被关掉（error_log /dev/null 会把真因吞掉）。"
+            )
     except _SkipProbe:
         pass
     except Exception as exc:
@@ -757,6 +819,9 @@ async def _doctor(
             print("  - 服务器未返回 Date 头")
     except Exception as exc:
         print(f"  - 无法检测：{util.redact(str(exc))}")
+
+    print("\n== 拥塞控制（BBR） ==")
+    _print_bbr_status()
 
     print("\n== 运行环境 ==")
     for label, path in (

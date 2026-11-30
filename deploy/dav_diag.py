@@ -11,7 +11,7 @@
 用法（密码走环境变量，别进 shell 历史）：
 
     DAV_USER='u' DAV_PASS='p' python3 deploy/dav_diag.py \
-        --base https://dav.example.com/webdav --dir offload
+        --base https://drive.sl.al/webdav --dir offload
 
 可选：
     --insecure      跳过 TLS 校验（自签证书）
@@ -232,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", default="",
                    help="从 config.toml 读取 [webdav]（base_url/username/password/remote_dir）")
     p.add_argument("--base", default="",
-                   help="base_url，例如 https://dav.example.com/webdav（也可由 --config 提供）")
+                   help="base_url，例如 https://drive.sl.al/webdav（也可由 --config 提供）")
     p.add_argument("--dir", default=None, help="remote_dir（默认取 config 或 offload）")
     p.add_argument("--user", default=os.environ.get("DAV_USER", ""))
     p.add_argument("--password", default=os.environ.get("DAV_PASS", ""))

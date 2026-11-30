@@ -23,7 +23,8 @@ remote_dir = "/offload"
 upload_concurrency = 2
 retries = 3
 chunk_size_kb = 1024       # 流式 PUT 的读盘块；千兆口可调 2048，慢盘/低内存调 256
-idle_timeout_sec = 300
+idle_timeout_sec = 300     # 读超时；同时是"写停滞"阈值：这么久一个字节都写不出去就掐断重传
+                           # （隧道半死时 PUT 会永久挂住且不报错，这个值就是兜底）
 verify_tls = true          # 自签证书的小众网盘可设 false
 verify_after_upload = true # 上传后逐个 PROPFIND 终验；网盘太慢可关
 verify_concurrency = 4     # 终验并发（纯 PROPFIND，比上传并发可以高一些）

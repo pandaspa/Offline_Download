@@ -406,11 +406,6 @@ class DB:
             rows = self._conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status")
             return {r["status"]: int(r["n"]) for r in rows}
 
-    def delete_task(self, task_id: str) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("DELETE FROM files WHERE task_id=?", (task_id,))
-            self._conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
-
     def delete_terminal(
         self,
         *,

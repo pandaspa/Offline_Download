@@ -1,174 +1,118 @@
 # Offline_Download
 
-**Telegram 磁力下载机器人：qBittorrent 离线下片 → 原样上传到你的 WebDAV 网盘 → 校验后自动清理本地。一条命令即可在新 VPS 上重建。**
+磁力离线下载系统：Telegram 发磁力 → qBittorrent 下载 → 上传到 WebDAV 网盘 → 校验后删本地。核心诉求是**换机几分钟重建**。
 
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](./requirements.txt)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Tests](https://img.shields.io/badge/tests-237%20passed-brightgreen)](./tests)
+- Python 3.10+，依赖只有 `aiogram` / `aiohttp` / `tomli`(3.10)
+- 原生 systemd（`offload.service` + `offload-qbt.service`），不用 Docker
+- 状态机：`pending → downloading → uploading → done`，异常 `failed`（保留本地）/ `canceled`
 
----
-
-## 这是什么？
-
-一个跑在云 VPS 上的**单用户离线下载系统**，全程用 Telegram bot 操作：
+## 架构
 
 ```
-你发一条磁力 → qBittorrent 下载 → 原样上传到你指定的 WebDAV 网盘 → 校验大小一致 → 删除本地文件 → Telegram 通知你完成
+Telegram ⇄ bot.py ─┐
+                   ├─→ SQLite(WAL)  任务状态唯一事实源
+worker.py ─────────┘
+  ├─→ qb.py      → qBittorrent-nox (127.0.0.1:8080)
+  └─→ webdav.py  → 你的网盘 (Basic auth, MKCOL/PUT/PROPFIND)
 ```
 
-核心设计目标是**可迁移**：下载机器经常换，新机器几分钟内一条命令就能重建，任务历史、未完成的下载都能接着跑。
-
-### 为什么做它
-
-- 主流 TG 下载 bot（mirror-leech 系列）都绑 GDrive / Telegram 频道 / MangoDB+Docker，而你手上的网盘只给了 **WebDAV 接口**；
-- 需要**换机几分钟重建**——尽量少依赖、单文件配置、原生 systemd；
-- 小众网盘配 rclone 太绕，**直连原生 WebDAV** 最简单。
-
----
-
-## 特性
-
-| 能力 | 说明 |
-|---|---|
-| 🧲 **磁力离线下载** | 直接发磁力链接、`.torrent` 文件，或指向 `.torrent` 的直链 |
-| ☁️ **WebDAV 原样上传** | 不打包不分卷；流式 PUT 内存占用恒定；上传后逐个 `PROPFIND` 终验大小，验证通过才删本地 |
-| 📱 **纯按钮控制台** | 只保留 `/bind /menu /start /help` 四个命令，其余全部是 `/menu` 里的按钮：VPS 状态 / 下载任务 / 云盘上传进度 / 种子健康体检 |
-| 🩺 **种子体检** | 只读本机 qB，九种结论（没资源 / 端口不通 / tracker 死了 / 元数据卡住…）告诉你该做什么——**不访问任何外部站点**，磁力里的私站 passkey 不会泄露 |
-| 💾 **99% 卡住救急** | 最后几个分片全网没人做种时，可按按钮把**已下完的完整文件**保存上传，不烂在磁盘上 |
-| ⏸️ **暂停 / 继续 / 重试 / 取消** | 全部按钮操作，取消时可选「保存已下内容」或「删除本地」 |
-| 🔄 **崩溃恢复** | 重启自动对账：半截任务续传、已传文件跳过、qB 错位条目认领，不会整部片子重下 |
-| 🖥️ **两台 VPS 互斥** | 同一个 bot token 只允许一台在跑：新机器在网盘上写租约自动接管，旧机器停机退出，不用手工干预 |
-| 🔒 **日志脱敏** | 磁力原文 / bot token / WebDAV 凭据不会出现在日志与通知里 |
-| 🚀 **一条命令重建** | `install.sh` 幂等安装 + `backup.sh` 迁移历史 + 原生 systemd，换机几分钟 |
-
-### 测试
-
-- `pytest`：**237 个单元/集成测试**（全 fake qB + fake WebDAV，无需真实环境）
-- 端到端：**29 项断言全通过**
-- `pyflakes` 静态检查无告警
-
----
-
-## 快速开始
-
-### 1. 准备
-
-- 一台 **Ubuntu VPS**（2 核 2GB / 40-60GB 盘即可）
-- 一个 **WebDAV** 网盘（任何支持 MKCOL/PUT/PROPFIND 的都可）
-- 一个 **Telegram bot token**（[@BotFather](https://t.me/botfather) 获取）
-
-### 2. 一条命令安装
-
-**方式 A：从 Git 直接拉取（目标机不需要预先有项目文件）**
+## 安装
 
 ```bash
+# 已有源码目录
+bash deploy/install.sh --config /root/Offline_Download/config.toml
+
+# 目标机没有源码：直接从 git 拉取后安装
 bash <(curl -fsSL https://raw.githubusercontent.com/pandaspa/Offline_Download/main/deploy/install.sh) \
   --repo https://github.com/pandaspa/Offline_Download.git
-# 也可指定安装目录 / 端口：
-bash <(curl -fsSL <install.sh 的 raw 链接>) \
-  --repo https://github.com/pandaspa/Offline_Download.git \
-  --config /root/offload/config.toml
 ```
 
-脚本会自动 `git clone` 到 `/root/Offline_Download`（可用 `--source-dir` 覆盖）然后继续安装。
+`install.sh` 会一并配置 BBR（回传走 TCP，慢链路不开会慢几十倍）；不想动网络参数加 `--no-bbr`。
 
-**方式 B：手动把项目传到服务器**
+## 常用命令
+
+安装后 `/usr/local/bin/offload` 任意目录可用：
 
 ```bash
-scp -r Offline_Download root@your-vps:/root/
-ssh root@your-vps 'bash /root/Offline_Download/deploy/install.sh --config /root/Offline_Download/config.toml'
+offload run --config /opt/offload/config.toml          # 启动（systemd 同款）
+offload doctor --config /opt/offload/config.toml       # 自检：配置/DB/qB/WebDAV/磁盘/时钟/BBR
+offload doctor --upload-mb 600 ...                     # 加传 600MB 探针，查服务端体积/临时目录限制
+offload diagnose --config /opt/offload/config.toml     # 没速度排查：端口/队列/每个种子
+offload lease --config /opt/offload/config.toml        # 看当前哪台机器持有跨机器租约
+offload lease --clear ...                              # 解除本机"已被接管"封锁
 ```
 
-安装脚本自动完成：系统依赖 → qBittorrent → Python venv → systemd 服务 → 配置模板 → 自检。
+## Telegram 控制台
 
-### 3. 填配置
+发 `/menu` 打开按钮控制台，所有操作都在按钮里：
 
-编辑 `/opt/offload/config.toml`（`chmod 600`），填三项：
+```
+🖥 VPS 状态   ⬇️ 下载任务   ☁️ 云盘上传   🩺 种子状态
+```
+
+文本命令只有 `/bind` `/menu` `/start` `/help`；其余旧命令已移除。直接发磁力 / `.torrent` 文件 / 指向 `.torrent` 的直链即可提交任务（直链交给 qB 解析，不是通用 HTTP 下载器）。
+
+> **单用户设计**：绑定口令是长期有效的共享密钥，所有已绑定会话看到同一份任务列表，不要外发。
+
+## 两台 VPS 同时跑
+
+同一个 bot token 只允许一台机器在跑。项目自带网盘租约互斥，**不用手工停旧机器**：
+
+1. 新机器装好、填同一份 `config.toml`、`systemctl start offload`
+2. 新机器在网盘写租约 `offload-cluster/instance.json` 接管 bot
+3. 旧机器每 `[cluster] check_interval_sec`（默认 120s）复查，发现不是自己的 → 停本机种子 + 退出（exit 4，systemd 不会重拉）
+4. 旧机器记下"已被接管"，之后重启直接拒绝启动；确认不要了执行 `offload lease --clear` 解除
+
+克隆整机镜像（`/etc/machine-id` 相同）时，在配置里显式写 `[cluster] instance_id = "vps-a"` / `"vps-b"`。
+
+## 迁移
+
+```bash
+scp -r Offline_Download root@new:/root/
+ssh root@new 'bash /root/Offline_Download/deploy/install.sh --config /root/Offline_Download/config.toml'
+# 保留历史：旧机 bash deploy/backup.sh → 新机 install.sh --restore backup.tar.gz
+```
+
+## 排查
+
+| 现象 | 先做什么 |
+|---|---|
+| 没速度 | `offload diagnose`；`firewalled` → 放行 `policy.qb_listen_port` 的 TCP+UDP |
+| 上传慢（几十 KB/s） | 查 `sysctl net.ipv4.tcp_congestion_control` 是否为 `bbr` |
+| 上传 5xx / 大文件失败 | `offload doctor --upload-mb 600`；对端查 nginx `client_body_temp_path` / `client_max_body_size` / `error_log` |
+| 机器人不回话 | `python deploy/bot_diag.py --config ...` |
+| 网盘 PUT 失败 | `python deploy/dav_diag.py --base <url> --dir <dir>` |
+
+## 只跑下载（关闭上传）
 
 ```toml
-[telegram]
-token = "123456:ABC..."          # @BotFather 获取
-bind_code = "..."                # 安装脚本自动生成，/bind 口令
-
-[webdav]
-base_url = "https://dav.example.com"   # 你的网盘
-username = "..."
-password = "..."
-
 [policy]
-qb_listen_port = 51413           # 固定端口，然后去云厂商安全组放行 TCP+UDP
+upload_enabled = false   # 下载完成即 done，本地文件保留；[webdav] base_url 可留空
 ```
 
-然后：
+## 目录
+
+```
+offload/  __main__ config db qb webdav uploader worker torrent_check selftest bot ui notify lease util lock
+deploy/   install.sh backup.sh uninstall.sh sync.sh dev-run.sh config.toml.example bot_diag.py dav_diag.py
+tests/    fake_qb.py fake_webdav.py e2e.py + pytest 套件
+```
+
+## 开发
 
 ```bash
-offload doctor            # 自检：配置 / DB / qB / WebDAV / 磁盘
-offload doctor --magnet   # 真实磁力下载 1MB 验证整条链路
-systemctl restart offload
+python -m pytest tests -q      # 单元/集成（fake qB + fake WebDAV）
+python -m tests.e2e            # 端到端验收（全 fake）
+python -m pyflakes offload tests
 ```
 
-### 4. 使用
+改完源码用 `bash deploy/dev-run.sh <cmd>` 直接用源码跑；`bash deploy/sync.sh --check` 同步到 `/opt/offload` 并重启 + 自检。
 
-在 Telegram 里给 bot 发 `/bind <口令>` 绑定，然后：
+> `sync.sh` 只同步代码，不跑 `install.sh` 的系统级步骤（BBR/防火墙/qB 安装）；新机器必须走 `install.sh`。
 
-- 直接发一条 **磁力链接** 或 `.torrent` 文件
-- `/menu` 打开控制台：看进度、暂停/继续、取消、看种子健康状态
-- 完成任务上传到网盘后，Telegram 会收到通知
+更多实现细节见 `AGENTS.md`（改代码前必读）。
 
----
-
-## 项目结构
-
-```
-offload/
-  __main__.py      CLI 入口（run / doctor / diagnose / probe / lease …）
-  bot.py           命令解析（纯逻辑）+ 面板回调 + aiogram 适配器
-  ui.py            交互式面板：文本 + 内联键盘（纯数据，可直接单测）
-  worker.py        状态机：pending → downloading → uploading → done/failed/canceled
-  qb.py            qBittorrent WebUI API（4.x / 5.x 双版本兼容）
-  webdav.py        WebDAV 客户端（MKCOL / 流式 PUT / PROPFIND / 429 退避）
-  uploader.py      扫描 → 上传 → 终验 → 落库 → 删本地
-  torrent_check.py  种子健康体检（做种者 / 资源 / 该做什么）
-  notify.py        通知文案 + 节流推送
-  lease.py         跨机器租约（两台 VPS 互斥）
-  selftest.py      真实磁力链路自检
-  db.py            SQLite（WAL），任务状态唯一事实源
-  config.py        TOML + 环境变量覆盖 + 校验（只读不写回）
-  util.py          日志脱敏 / 格式化 / 安全删除
-  lock.py          单实例 flock
-deploy/            安装 / 备份 / 卸载 / 同步 + 两个只读排查工具
-tests/             fake qB + fake WebDAV + pytest 套件 + 端到端
-```
-
-运行依赖只有 `aiogram` / `aiohttp`（Python 3.11+ 连 `tomli` 都不需要）。
-
----
-
-## 文档
-
-| 文档 | 内容 |
-|---|---|
-| [`README.md`](./README.md) | 本页：项目介绍 + 快速开始 |
-| [`AGENTS.md`](./AGENTS.md) | 给开发者：架构分层、关键实现语义、改代码守则、qB 4.x/5.x 差异 |
-
-更多使用细节见 AGENTS.md 与 `deploy/config.toml.example` 里的注释。
-
----
-
-## 常见问题
-
-**下载到 99% 卡住 / 最后一点没速度？**
-最后几个分片全网没人做种时，qB 永远到不了 100%。进 `/menu` → 🩺 种子状态 看有没有源；确认是冷门种子后，可以在「下载任务」里选「取消并保存已下内容」，把已下完的完整文件传上云。
-
-**两台 VPS 共用同一个 bot token？**
-项目自带互斥：新机器在网盘上写租约自动接管，旧机器检测到后停掉本机种子并退出（exit 4），不需要手工干预。详见 AGENTS.md。
-
-**VPS 只有下载需求，不需要上传？**
-配置 `policy.upload_enabled = false` 即关闭整条上传链路，下载完成直接结束、本地文件保留。
-
----
-
-## 许可证
+## 许可
 
 [MIT](./LICENSE) © 2026 Offline_Download 贡献者
 

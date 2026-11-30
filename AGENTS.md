@@ -38,7 +38,12 @@ lease.py      ← 跨机器租约（网盘上的 instance.json），只依赖 we
 | 崩溃恢复 | `db.recover_interrupted()` 保留 pending（重启后重新提交；qB 已有条目会被 `_adopt_existing` 认领）；`worker.reconcile()` 对账 qB 缺失/本地目录丢失 → 按 `on_missing_files` 重下或失败；qB 读不到时**跳过**对账（避免误判整批重下） |
 | 重下 | `_redownload()` 先删 qB 旧条目再回 pending，并清空内部计时（否则死循环：认领已完成 → 空目录失败 → 再重下） |
 | 磁力 hash | `qb.magnet_hash()` 把 base32/十六进制统一成 40 位小写十六进制；`qb.torrent_infohash()` 算 `.torrent` 的 info SHA-1。查 qB 一律用这两个函数 |
-| 上传失败重试 | 判据只有 `webdav.is_transient_error()`：401/4xx 永久错误不重试，5xx/连接超时重试 |
+| 上传失败重试 | 判据只有 `webdav.is_transient_error()`：401/4xx 永久错误不重试，5xx/连接超时/`WebDAVStallError` 重试 |
+| 写停滞看门狗 | `_FilePayload.write` 按 64KB 切片写、每片计 `idle_timeout_sec`（默认 300s）；超时抛 `WebDAVStallError`（可重试）。aiohttp 的超时只有 `sock_read`，管不到纯写的 PUT——没有它，隧道半死时任务会永远停在 uploading 且日志空白。**按切片而不是按整块计时**，否则慢链路（13KB/s）会被误杀 |
+| 上传心跳 | `Uploader._heartbeat` 每 60s 打一行「上传中：x/y 百分比，速度/s，在途 N 个」。与看门狗分工：看门狗负责**掐断**死链，心跳负责**让人看见**还活着。没有它，慢链路传 20GB 时日志只有开头一行，"慢"和"挂死"分不清（2026-11-30 排查最费时间的地方） |
+| 失败通知带进度 | `Uploader._failure_message`：失败通知第一行是「N/M 个文件已成功，仅剩 K 个未传（重试只补传这些）」。全部传完才失败（终验/清理阶段）时写「M 个文件都已传完」。一个都没传成（401/连接失败）时不加前缀，直接报错 |
+| HTTP 错误文本 | `webdav._summarize_error_body` 优先取 `<title>`（nginx 整页 HTML 只截 200 字符会只剩 `<html><head><tit`）；`_status_hint` 给 5xx/413/403/409/423 附一句"下一步查什么"。5xx 一律先指向**服务端**，别让人在客户端反复调参 |
+| 回传拥塞控制（BBR） | 回传是 TCP：跨网/CGNAT 在 `cubic` 下只有几十 KB/s，开 BBR 快几十倍（实测 13KB/s→1MB/s）。`deploy/install.sh` 的 `setup_bbr()` 幂等配置：`modules-load.d`（`tcp_bbr`/`sch_fq`）+ `sysctl.d`（`fq`/`bbr`）+ `modprobe` + `sysctl --system` + 每接口 `tc qdisc replace … fq`，最后校验。**模块必须先加载**，否则 `sysctl --system` 以 `Invalid argument` 静默跳过；`default_qdisc` 只影响新接口，已有 `wg0`/`ens18` 要单独换。**别用 `modinfo` 判内核支持**（精简镜像无 kmod 会误判）——`modprobe` 后查 `/proc/sys/net/ipv4/tcp_available_congestion_control`。`--no-bbr` 可跳过，管理菜单第 7 项可单独跑。拥塞控制只在发送端生效，对端盒子 4.4 内核不需要。`doctor` 的「拥塞控制（BBR）」段显示当前值 |
 | 首次/重试上传 | `resume=` 看 `db.list_files()` 是否已有记录：首次上传不做逐文件 PROPFIND；重试（崩溃/面板「重试」）才比对远端大小做幂等跳过 |
 | 日志脱敏 | `util.install_redaction()` 给根 handler 挂 `RedactingFilter`；所有通知文案再过 `util.redact()` |
 | 种子体检 | `torrent_check.check()` 是唯一判定入口（控制台「🩺 种子状态」与 `diagnose` 共用）；只读本机 qB，不查外部站点 |
@@ -61,6 +66,7 @@ lease.py      ← 跨机器租约（网盘上的 instance.json），只依赖 we
 python -m pytest tests -q          # 单元/集成（fake qB + fake WebDAV）
 python -m tests.e2e                # 端到端 29 项断言（全 fake，无需真实网盘）
 python -m offload --config cfg doctor   # 真实环境自检（含 qB 连通性/队列）
+python -m offload --config cfg doctor --upload-mb 600  # 另传一个 600MB 文件探针（查服务端临时目录/体积上限）
 python -m offload --config cfg diagnose # 没速度排查（端口/队列/每个种子的做种情况）
 python -m offload --config cfg probe    # 打印真实 qB 版本/偏好键（定 U1/U2 常量）
 python -m pyflakes offload tests   # 静态检查（无未用导入/未定义名）
@@ -68,7 +74,7 @@ python -m pyflakes offload tests   # 静态检查（无未用导入/未定义名
 
 Windows 开发走 WSL：
 ```powershell
-wsl -d Ubuntu-22.04 -- bash -lc 'cd /path/to/Offline_Download && python3 -m pytest tests -q'
+wsl -d Ubuntu-22.04 -- bash -lc 'cd /mnt/d/code/Offline_Download && python3 -m pytest tests -q'
 ```
 
 ## 6. 改代码守则
@@ -100,6 +106,8 @@ bash deploy/backup.sh --include-downloads   # 另含 downloads/ 与 qB 种子
 bash deploy/install.sh --restore backup.tar.gz
 bash deploy/uninstall.sh [--purge]
 ```
+
+`install.sh` 会顺手配 BBR（见 §3「回传拥塞控制」）；不想动网络参数加 `--no-bbr`。
 
 ## 8. 下一次开发从这里开始
 

@@ -202,7 +202,7 @@ class QBittorrent:
             text = (await resp.text()).strip()
         if text.lower() != "ok." and not self._logged_in:
             # LocalHostAuth=false 时，空凭据也可能返回 "Fails."
-            if not self.username and not (self.password or ""):
+            if not self.username and not self.password:
                 LOG.info("qB 未登录但本地免密可能生效，继续尝试 API")
             else:
                 raise QBError(f"qB 登录失败：{text[:80]}")

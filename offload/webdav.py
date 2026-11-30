@@ -35,6 +35,9 @@ _OK_MKCOL = (200, 201, 405)
 _PERMANENT_PUT_STATUS = (400, 403, 405, 413, 507)
 
 DEFAULT_CHUNK = 1024 * 1024
+# 写入看门狗的计时粒度：每写这么点字节就要"动"一次，否则算停滞。
+# 64KB 在 13KB/s 的慢链路上约 5s，远小于 300s 阈值，不会误杀慢速上传。
+_STALL_SLICE = 64 * 1024
 
 
 class WebDAVError(RuntimeError):
@@ -49,6 +52,15 @@ class WebDAVPermanentError(WebDAVError):
     """4xx 里"再试也一样"的失败（403 配额/无权限、413 超过大小、507 空间不足…）。
 
     这些一律不重试：对一个 8GB 文件连传 4 遍再报错，浪费的正是最贵的东西。
+    """
+
+
+class WebDAVStallError(WebDAVError):
+    """PUT 在阈值时间内一个字节都没写出去（隧道半死/连接被黑洞）。
+
+    **这是可重试的**：链路抖动一次不该把 20GB 的上传判死。但如果之前一直没报错，
+    任务会永远停在 uploading 且日志空白——所以这个异常存在的意义就是"把静默挂死
+    变成一条可见的失败并触发重试"。
     """
 
 
@@ -71,6 +83,7 @@ class _FilePayload(aiohttp.Payload):
         on_progress: Optional[Callable[[int, int], None]] = None,
         chunk_size: int = DEFAULT_CHUNK,
         should_abort: Optional[Callable[[], bool]] = None,
+        stall_timeout: Optional[float] = None,
     ) -> None:
         super().__init__(size, content_type="application/octet-stream")
         self._path = path
@@ -79,10 +92,15 @@ class _FilePayload(aiohttp.Payload):
         self._chunk = chunk_size
         self._cb = on_progress
         self._abort = should_abort
+        self._stall_timeout = stall_timeout
 
     @property
     def path(self) -> str:
         return self._path
+
+    @property
+    def sent(self) -> int:
+        return self._sent
 
     def decode(self, encoding: str = "utf-8", errors: str = "strict") -> str:
         return f"<file payload {self._path} {self._size}B>"
@@ -97,13 +115,33 @@ class _FilePayload(aiohttp.Payload):
                 chunk = await loop.run_in_executor(None, fh.read, self._chunk)
                 if not chunk:
                     break
-                await writer.write(chunk)
-                self._sent += len(chunk)
-                if self._cb:
+                # 看门狗：aiohttp 的超时里只有 sock_read（约束"读"），而上传是纯"写"。
+                # 隧道半死时 writer.write 会一直卡在 TCP 发送缓冲上，不抛错、不重试、
+                # 不打日志，任务永远停在 uploading。这里给写入加时限，超时抛可重试错误。
+                #
+                # 按 _STALL_SLICE 切片写、每片单独计时：超时量的必须是"多久没写出
+                # 一个小区块"，而不是"多久没写完一整块"。否则慢但活着的链路
+                # （例如 13KB/s + 8MB 块 = 10 分钟）会被当成死链误杀。
+                for off in range(0, len(chunk), _STALL_SLICE):
+                    piece = chunk[off:off + _STALL_SLICE]
                     try:
-                        self._cb(self._sent, self._size)
-                    except Exception:  # 进度回调出错不影响上传
-                        pass
+                        if self._stall_timeout is not None:
+                            await asyncio.wait_for(
+                                writer.write(piece), timeout=self._stall_timeout
+                            )
+                        else:
+                            await writer.write(piece)
+                    except asyncio.TimeoutError:
+                        raise WebDAVStallError(
+                            f"PUT 停滞：{self._stall_timeout:.0f}s 内未写出 "
+                            f"{len(piece)}B（已发送 {self._sent}/{self._size}B）：{self._path}"
+                        ) from None
+                    self._sent += len(piece)
+                    if self._cb:
+                        try:
+                            self._cb(self._sent, self._size)
+                        except Exception:  # 进度回调出错不影响上传
+                            pass
         finally:
             await loop.run_in_executor(None, fh.close)
 
@@ -111,6 +149,53 @@ class _FilePayload(aiohttp.Payload):
 def _encode_path(path: str) -> str:
     """'/a/b c.txt' → '/a/b%20c.txt'（逐段编码，保留斜杠）。"""
     return "/".join(quote(seg, safe="") for seg in path.split("/"))
+
+
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def _summarize_error_body(body: bytes, limit: int = 200) -> str:
+    """把错误响应体压成一行能看的文本。
+
+    nginx 的 500 是整页 HTML（`<html><head><title>500 Internal Server Error</title>…`），
+    原样截 200 字符塞进 Telegram，只剩 `<html><head><tit` 这种噪音，真正有用的
+    "500 Internal Server Error" 反而被切掉。这里优先取 `<title>`，其次去标签取正文；
+    XML（SabreDAV/Nextcloud 的 `<d:error>`）同样适用——它的正文就是错误描述。
+    """
+    text = body.decode("utf-8", "replace")
+    if "<" in text and ">" in text:
+        m = _HTML_TITLE_RE.search(text)
+        text = m.group(1) if m else _HTML_TAG_RE.sub(" ", text)
+    text = _WS_RE.sub(" ", text).strip()
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def _status_hint(status: int) -> str:
+    """把失败码翻译成"下一步查什么"，附在错误文本后面。
+
+    2026-11-30 的教训：PUT 500 的通知里只有一页 nginx HTML，看不出根因是**服务端**
+    上传临时目录（/tmp 是 tmpfs）空间不足，白查了一晚上客户端。5xx 一律先提示
+    去服务端找原因，别让人在客户端反复调参数。
+    """
+    if status in (500, 502, 503, 504):
+        return (
+            "服务端错误，客户端改参数没用：先查网盘/反代的错误日志。"
+            "常见根因是服务端上传临时目录空间不足（nginx 的 client_body_temp_path）、"
+            "单请求体超限或存储后端异常；对端是 nginx 时先确认 error_log 没被关掉"
+        )
+    if status == 507:
+        return "服务端存储空间不足：清理网盘或换更大容量"
+    if status == 413:
+        return "请求体超过服务端限制：调大对端的 client_max_body_size 或本项目 max_file_size_mb"
+    if status == 403:
+        return "无写权限或配额到顶：检查账号权限与网盘配额"
+    if status == 409:
+        return "父目录不存在或目录被锁：检查远端目录"
+    if status == 423:
+        return "目标文件被锁定（可能正在被其他客户端写入）"
+    return ""
 
 
 def _norm(path: str) -> str:
@@ -317,7 +402,7 @@ class WebDAV:
             except Exception:
                 pass
         raise WebDAVError(
-            f"MKCOL {_norm(full_path)} → HTTP {status} {body[:200].decode('utf-8', 'replace')}".strip()
+            f"MKCOL {_norm(full_path)} → HTTP {status} {_summarize_error_body(body)}".strip()
         )
 
     async def mkdirs(self, remote_path: str, known: Optional[set[str]] = None) -> None:
@@ -347,8 +432,12 @@ class WebDAV:
         timeout_sec: Optional[float] = None,
         chunk_size: int = DEFAULT_CHUNK,
         should_abort: Optional[Callable[[], bool]] = None,
+        stall_timeout: Optional[float] = None,
     ) -> None:
         size = os.path.getsize(abs_file)
+        # 写入停滞阈值：默认复用 idle_timeout（300s）。上传是纯写、sock_read 管不到，
+        # 没有这个上限时链路黑洞会让 PUT 永远挂着且不留日志。
+        stall = stall_timeout if stall_timeout is not None else self.idle_timeout
 
         def new_payload() -> _FilePayload:
             return _FilePayload(
@@ -357,6 +446,7 @@ class WebDAV:
                 on_progress,
                 chunk_size=max(64, chunk_size),
                 should_abort=should_abort,
+                stall_timeout=stall,
             )
 
         body = new_payload()
@@ -372,8 +462,11 @@ class WebDAV:
         )
         if 200 <= status < 300:
             return
-        detail = snippet.decode("utf-8", "replace").replace("\n", " ").strip()[:200]
+        detail = _summarize_error_body(snippet)
+        hint = _status_hint(status)
         msg = f"PUT {remote_path} → HTTP {status}" + (f" {detail}" if detail else "")
+        if hint:
+            msg += f"\n（{hint}）"
         if status in _PERMANENT_PUT_STATUS:
             # 413（服务端限制单请求体）、507（空间不足）、403（配额/权限）重试也不会变
             raise WebDAVPermanentError(msg)
@@ -402,8 +495,11 @@ class WebDAV:
         )
         if 200 <= status < 300:
             return
-        detail = snippet.decode("utf-8", "replace").replace("\n", " ").strip()[:200]
+        detail = _summarize_error_body(snippet)
         msg = f"PUT {_norm(full_path)} → HTTP {status}" + (f" {detail}" if detail else "")
+        hint = _status_hint(status)
+        if hint:
+            msg += f"\n（{hint}）"
         if status in _PERMANENT_PUT_STATUS:
             raise WebDAVPermanentError(msg)
         raise WebDAVError(msg)
@@ -488,7 +584,7 @@ class WebDAV:
         return None
 
     # ------------------------------------------------------------ probes
-    async def probe(self) -> dict[str, object]:
+    async def probe(self, *, probe_size_mb: float = 0) -> dict[str, object]:
         """doctor 用：MKCOL / PUT / PROPFIND / DELETE 探针（路径相对 remote_dir）。
 
         探针目录**不带点号**：部分网盘（坚果云等）禁止隐藏文件/目录，用 `.offload-probe`
@@ -500,6 +596,11 @@ class WebDAV:
         - 只有子目录失败 → 新建目录的权限/属主继承有问题，与网格盘无关
         （MKCOL 只动目录元数据，PUT 才真正落到存储层，所以"MKCOL ok + PUT 500"
         基本可以断定问题在存储后端，不在鉴权与路径。）
+
+        `probe_size_mb > 0` 时再传一个**大文件**探针。2026-11-30 的现场就是
+        "png/jpg 全成功、只有一个 600MB 的 mp4 返回 500"——服务端上传临时目录
+        （nginx `client_body_temp_path`）只有几百 MB 空间，20 字节的探针永远发现不了。
+        大文件探针是唯一能提前复现这类故障的手段，代价是耗时（按实际带宽）。
         """
         report: dict[str, object] = {}
         dir_name = "offload-probe"
@@ -559,7 +660,13 @@ class WebDAV:
         except Exception as exc:
             report["propfind"] = f"fail: {exc}"
 
-        for rel in (sub_file, root_file):
+        big_rel = dir_name + "/big.bin"
+        big_ran = bool(probe_size_mb and probe_size_mb > 0)
+        if big_ran:
+            report["put_big"] = await self._probe_big_put(big_rel, probe_size_mb)
+
+        # 大探针没跑时 big.bin 从没创建过，别为它多发一个必然 404 的 DELETE
+        for rel in (sub_file, root_file, big_rel) if big_ran else (sub_file, root_file):
             try:
                 await self._request("DELETE", self.url_for(rel), read_body=False)
             except Exception:
@@ -569,6 +676,47 @@ class WebDAV:
         except Exception:
             pass
         return report
+
+    async def _probe_big_put(self, rel_path: str, size_mb: float) -> str:
+        """传一个 size_mb 大小的探针文件，返回 'ok …' 或 'HTTP xxx …'。
+
+        与 `_put` 不同：**不重试**。大文件探针要的是"这个体积能不能过"，
+        重试只会让已经跑了几分钟的诊断再翻倍；5xx 一次就足以说明问题。
+        """
+        import tempfile
+
+        size = int(size_mb * 1024 * 1024)
+        tmp = tempfile.NamedTemporaryFile(prefix="offload-probe-", suffix=".bin", delete=False)
+        try:
+            # 写几百 MB 的零块是纯 CPU/磁盘活：放进线程，别把 doctor 的事件循环卡住
+            await asyncio.to_thread(_fill_file, tmp, size)
+            try:
+                await self.put(tmp.name, rel_path, stall_timeout=self.idle_timeout)
+            except WebDAVError as exc:
+                # doctor 用 "HTTP 5xx" / "HTTP 40x" 前缀判类别，统一成这个形状
+                text = str(exc).replace("\n", " ").strip()
+                m = re.search(r"HTTP \d{3}.*", text)
+                return m.group(0) if m else text
+            return f"ok（{size_mb:g}MB 上传成功）"
+        except OSError as exc:
+            return f"fail: 本地写临时文件失败 {exc}"
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+
+
+def _fill_file(fh: Any, size: int) -> None:
+    """把 size 字节的零写进已打开的临时文件并关闭它（供 to_thread 调用）。"""
+    # 1MB 的零块反复写，别为诊断吃掉几 GB 内存
+    block = b"\0" * (1024 * 1024)
+    remaining = size
+    while remaining > 0:
+        n = min(remaining, len(block))
+        fh.write(block[:n])
+        remaining -= n
+    fh.close()
 
 
 def is_transient_error(exc: BaseException) -> bool:
@@ -580,6 +728,8 @@ def is_transient_error(exc: BaseException) -> bool:
     """
     if isinstance(exc, (WebDAVAuthError, WebDAVPermanentError, _UploadAborted)):
         return False
+    if isinstance(exc, WebDAVStallError):
+        return True   # 链路抖动：退避后重传，绝不能因此把大文件判死
     if isinstance(exc, (aiohttp.ClientConnectionError, aiohttp.ServerDisconnectedError)):
         return True
     if isinstance(exc, (asyncio.TimeoutError, ConnectionError, TimeoutError)):
@@ -594,6 +744,26 @@ def is_transient_error(exc: BaseException) -> bool:
             return True
         return status >= 500
     return False
+
+
+def _describe_upload_error(exc: BaseException) -> str:
+    """取最能说明问题的那层异常文本。
+
+    aiohttp 会把 payload.write 里抛的异常包进 ClientConnectionError
+    （"Failed to send bytes into the underlying connection Connection<...>: 原异常"），
+    直接打出来是一长串连接键，真正的原因（例如 PUT 停滞）被埋在里面。
+    """
+    chain: list[str] = []
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(f"{type(cur).__name__}: {cur}")
+        cur = cur.__cause__ or cur.__context__
+    # 根因优先；同一条链只留最有信息量的两层，避免日志爆炸
+    if len(chain) > 1:
+        return chain[0] + " ← " + chain[-1]
+    return chain[0] if chain else str(exc)
 
 
 def _http_status_of(text: str) -> Optional[int]:
@@ -673,7 +843,8 @@ async def upload_file(
                 break
             delay = min(60.0, backoff_base * (2 ** attempt))
             LOG.warning(
-                "上传 %s 第 %d 次失败，%.0fs 后重试：%s", remote_path, attempt + 1, delay, util.redact(str(exc))
+                "上传 %s 第 %d 次失败，%.0fs 后重试：%s",
+                remote_path, attempt + 1, delay, util.redact(_describe_upload_error(exc)),
             )
             await asyncio.sleep(delay)
     assert last is not None

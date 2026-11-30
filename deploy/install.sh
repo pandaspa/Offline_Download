@@ -51,13 +51,15 @@ usage() {
 用法：
   install.sh [--config PATH] [--qb-source apt|static|manual] [--restore FILE]
              [--dir PATH] [--qb-port PORT] [--bt-port PORT] [--no-firewall]
-             [--include-downloads] [--purge] [--menu]
+             [--no-bbr] [--include-downloads] [--purge] [--menu]
   install.sh --repo <git-url> [--source-dir PATH] [--config PATH] ...
   install.sh --help
 
 --repo <git-url>   直接从 git 仓库拉取源码再安装（目标机上不需要预先有项目文件）。
                    clone 到 --source-dir（默认 /root/Offline_Download）后自动继续。
 --source-dir PATH  --repo 时源码落地目录（默认 /root/Offline_Download）。
+--no-bbr           不配置 BBR 拥塞控制（默认配置；回传走 TCP，慢链路上不开会慢几十倍）。
+                   ⚠ 只在两台机器直连、链路干净时才有意义。
 
 无参数且已安装时会进入管理菜单。
 EOF
@@ -66,6 +68,7 @@ EOF
 PURGE=0
 MENU_MODE=0
 NO_FIREWALL="${OFFLOAD_NO_FIREWALL:-0}"
+NO_BBR="${OFFLOAD_NO_BBR:-0}"
 REPO_URL=""
 SOURCE_DIR="/root/Offline_Download"
 while [ $# -gt 0 ]; do
@@ -89,6 +92,7 @@ while [ $# -gt 0 ]; do
     --purge) PURGE=1; shift ;;
     --menu) MENU_MODE=1; shift ;;
     --no-firewall) NO_FIREWALL=1; shift ;;
+    --no-bbr) NO_BBR=1; shift ;;
     --include-downloads) INCLUDE_DOWNLOADS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "未知参数：$1（--help 查看用法）" ;;
@@ -164,6 +168,66 @@ apt_install() {
   local pkgs=("$@")
   apt-get install -y -qq --no-install-recommends "${pkgs[@]}" \
     || die "apt 安装失败：${pkgs[*]}"
+}
+
+# ---------------------------------------------------------------- BBR
+# 为什么要在这里配：回传走 WebDAV/TCP，而本项目实测的线路（VPS→家里盒子，
+# 疑似 CGNAT 路径）在 cubic 下 TCP 只有 225 Kbit/s，开 BBR 后升到 8.9 Mbps、
+# 上传从 13KB/s 升到 ~1MB/s（80 倍）。不配 BBR，换机重建后速度会莫名其妙地
+# 慢回几十 KB/s，而现象和"没资源/网盘慢"长得一模一样，很难定位。
+#
+# 三条都不能省：
+#   1. 模块（tcp_bbr/sch_fq）必须先加载 —— 没加载时 `sysctl --system`
+#      会以 "Invalid argument" 静默跳过 BBR，看起来像写进去了其实没生效
+#   2. default_qdisc=fq 只对**新建**接口生效，已有的 wg0/ens18 要 tc qdisc replace
+#   3. 写在 sysctl.d 里才能重启持久（临时 sysctl -w 重启即失效）
+setup_bbr() {
+  step "BBR 拥塞控制"
+  if [ "${NO_BBR:-0}" = "1" ]; then
+    warn "已跳过（--no-bbr）。回传走 TCP，不配 BBR 时慢链路可能只有几十 KB/s"
+    return 0
+  fi
+  # 判断内核到底能不能用 BBR：不靠 modinfo（精简镜像常没装 kmod，会误判成"不支持"），
+  # 直接试着加载模块，再看 /proc 里有没有注册进来。内建 BBR 的内核不加载模块也会出现。
+  modprobe tcp_bbr 2>/dev/null || true
+  modprobe sch_fq 2>/dev/null || true
+  if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+    warn "当前内核没有可用的 BBR（$(uname -r)）：跳过。升内核后才能启用"
+    return 0
+  fi
+
+  printf 'tcp_bbr\nsch_fq\n' > /etc/modules-load.d/bbr.conf
+
+  cat > /etc/sysctl.d/99-bbr.conf <<'EOF'
+# Offline_Download: 回传走 TCP，慢链路（CGNAT/跨网）必须靠 BBR
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+  sysctl --system >/dev/null 2>&1 || warn "sysctl --system 有告警（BBR 可能未生效，见下方校验）"
+
+  # 已有接口的 qdisc 不会跟着 default_qdisc 变：逐个替换，失败只警告
+  local dev
+  if command -v tc >/dev/null 2>&1; then
+    for dev in $(ls /sys/class/net 2>/dev/null); do
+      # 显式 if 而不是 `[ ... ] && continue`：后者在 set -e 下依赖
+      # "&& 列表里非末尾命令失败不退出" 这条细则，写死更稳
+      if [ "$dev" = "lo" ]; then
+        continue
+      fi
+      tc qdisc replace dev "$dev" root fq 2>/dev/null || true
+    done
+  else
+    warn "没找到 tc（iproute2）：已有接口的 qdisc 不会变成 fq，重启后才会生效"
+  fi
+
+  local cc qd
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+  qd="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+  if [ "$cc" = "bbr" ]; then
+    ok "BBR 已启用（qdisc=${qd:-未知}）；已写入 /etc/sysctl.d/99-bbr.conf，重启持久"
+  else
+    warn "BBR 未生效（当前 ${cc:-未知}）：检查内核是否支持，或手动 sysctl -w net.ipv4.tcp_congestion_control=bbr 看报错"
+  fi
 }
 
 # ---------------------------------------------------------------- firewall
@@ -770,8 +834,9 @@ menu() {
   while true; do
     printf '\n%s离线下载（%s）管理菜单%s\n' "$CYA" "$APP_DIR" "$RST"
     printf '  1) 查看状态\n  2) 重装/升级（重跑安装，不覆盖配置）\n  3) 重启服务\n'
-    printf '  4) 备份（config + DB）\n  5) 查看日志（最近 60 行）\n  6) 卸载（保留数据）\n  0) 退出\n'
-    read -r -p "选择 [0-6]: " choice || exit 0
+    printf '  4) 备份（config + DB）\n  5) 查看日志（最近 60 行）\n  6) 卸载（保留数据）\n'
+    printf '  7) 检查/启用 BBR（上传慢时先看这个）\n  0) 退出\n'
+    read -r -p "选择 [0-7]: " choice || exit 0
     case "$choice" in
       1) systemctl --no-pager status "$UNIT_BOT" "$UNIT_QB" | head -40 ;;
       2) main_install ;;
@@ -779,6 +844,7 @@ menu() {
       4) do_backup ;;
       5) journalctl -u "$UNIT_BOT" -n 60 --no-pager ;;
       6) do_uninstall; exit 0 ;;
+      7) setup_bbr ;;
       0|"") exit 0 ;;
       *) warn "无效选择" ;;
     esac
@@ -798,11 +864,11 @@ main_install() {
   ensure_apt
   local p
   local missing=()
-  for p in python3 curl sqlite3 tar; do
+  for p in python3 curl sqlite3 tar tc; do
     command -v "$p" >/dev/null 2>&1 || missing+=("$p")
   done
   if [ ${#missing[@]} -ne 0 ] || [ ! -x "$(command -v python3)" ]; then
-    apt_install python3 python3-venv python3-pip curl ca-certificates sqlite3 tar
+    apt_install python3 python3-venv python3-pip curl ca-certificates sqlite3 tar iproute2
     ok "系统依赖已安装"
   else
     # venv 模块可能单独缺失（Debian 精简镜像常见）
@@ -814,6 +880,9 @@ main_install() {
   if command -v timedatectl >/dev/null 2>&1; then
     systemctl enable --now systemd-timesyncd >/dev/null 2>&1 || true
   fi
+
+  # 回传走 TCP：慢链路没有 BBR 会掉到几十 KB/s，装完必须顺手配好（幂等）
+  setup_bbr
 
   step "用户与目录"
   ensure_user
@@ -859,6 +928,7 @@ main_install() {
   say "  自检：$PY_BIN -m offload --config $CONFIG_PATH doctor --magnet"
   say "  速度排查：$PY_BIN -m offload --config $CONFIG_PATH diagnose"
   say "  端口：BT ${BT_PORT}（TCP+UDP）已尝试在本机放行；云厂商安全组需手动放行同一端口"
+  say "  BBR：$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '未知')（回传走 TCP，慢链路必须开）"
   say "  重跑本脚本可进入管理菜单"
   if [ -n "$REPO_URL" ]; then
     say "  本次由 git 仓库引导安装，源码在 $SRC_DIR（改代码后重跑本脚本同步）"
